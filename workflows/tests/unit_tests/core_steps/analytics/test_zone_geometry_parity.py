@@ -133,3 +133,104 @@ def test_lean_polygon_zone_matches_supervision() -> None:
                 supervision_zone.trigger(sv.Detections(xyxy=xyxy)),
             )
             assert lean_zone.current_count == supervision_zone.current_count
+
+
+def _line_zone_pair() -> tuple:
+    start, end = (0.0, 100.0), (200.0, 100.0)
+    return (
+        LeanLineZone(start, end, [sv.Position.CENTER]),
+        sv.LineZone(
+            start=sv.Point(*start),
+            end=sv.Point(*end),
+            triggering_anchors=[sv.Position.CENTER],
+        ),
+    )
+
+
+def _box_at(y: float) -> np.ndarray:
+    return np.array([[90.0, y - 5.0, 110.0, y + 5.0]])
+
+
+def test_lean_line_zone_forgets_tracks_that_were_absent_for_two_frames() -> None:
+    lean_zone, supervision_zone = _line_zone_pair()
+    tracker_ids = np.array([7])
+    frames = [_box_at(50.0), None, None, _box_at(150.0)]
+
+    for xyxy in frames:
+        if xyxy is None:
+            lean_zone.trigger(np.empty((0, 4)), np.empty(0, dtype=int))
+            supervision_zone.trigger(sv.Detections.empty())
+            continue
+        lean_in, lean_out = lean_zone.trigger(xyxy, tracker_ids)
+        supervision_in, supervision_out = supervision_zone.trigger(
+            sv.Detections(xyxy=xyxy, tracker_id=tracker_ids)
+        )
+        np.testing.assert_array_equal(lean_in, supervision_in)
+        np.testing.assert_array_equal(lean_out, supervision_out)
+
+    assert lean_zone.in_count == supervision_zone.in_count == 0
+    assert lean_zone.out_count == supervision_zone.out_count == 0
+
+
+def test_lean_line_zone_forgets_tracks_missing_from_nonempty_frames() -> None:
+    lean_zone, supervision_zone = _line_zone_pair()
+    other_box = np.array([[10.0, 400.0, 20.0, 410.0]])
+    frames = [
+        (_box_at(50.0), np.array([7])),
+        (other_box, np.array([8])),
+        (other_box, np.array([8])),
+        (_box_at(150.0), np.array([7])),
+    ]
+
+    for xyxy, tracker_ids in frames:
+        lean_zone.trigger(xyxy, tracker_ids)
+        supervision_zone.trigger(sv.Detections(xyxy=xyxy, tracker_id=tracker_ids))
+
+    assert lean_zone.in_count == supervision_zone.in_count
+    assert lean_zone.out_count == supervision_zone.out_count
+
+
+def test_lean_line_zone_ignores_unconfirmed_negative_tracker_ids() -> None:
+    lean_zone, supervision_zone = _line_zone_pair()
+    tracker_ids = np.array([-1, -1])
+
+    for ys in ((50.0, 150.0), (150.0, 50.0)):
+        xyxy = np.concatenate([_box_at(ys[0]), _box_at(ys[1])])
+        lean_in, lean_out = lean_zone.trigger(xyxy, tracker_ids)
+        supervision_in, supervision_out = supervision_zone.trigger(
+            sv.Detections(xyxy=xyxy, tracker_id=tracker_ids)
+        )
+        np.testing.assert_array_equal(lean_in, supervision_in)
+        np.testing.assert_array_equal(lean_out, supervision_out)
+
+    assert lean_zone.in_count == supervision_zone.in_count
+    assert lean_zone.out_count == supervision_zone.out_count
+
+
+def test_lean_line_zone_matches_supervision_with_tracks_coming_and_going() -> None:
+    rng = np.random.default_rng(2026)
+
+    for scenario in range(150):
+        start = tuple(rng.uniform(0, 100, size=2))
+        end = tuple(rng.uniform(0, 100, size=2) + np.array([60.0, 0.0]))
+        lean_zone = LeanLineZone(start, end)
+        supervision_zone = sv.LineZone(start=sv.Point(*start), end=sv.Point(*end))
+        n = 5
+        centers = rng.uniform(0, 100, size=(n, 2))
+        velocity = rng.normal(0, 15, size=(n, 2))
+        ids = np.arange(n)
+
+        for _ in range(40):
+            centers += velocity * rng.uniform(0.2, 1.0)
+            sizes = rng.uniform(1, 20, size=(n, 2))
+            xyxy = np.concatenate([centers - sizes / 2, centers + sizes / 2], axis=1)
+            visible = rng.random(n) > (0.5 if scenario % 2 else 0.2)
+            lean_in, lean_out = lean_zone.trigger(xyxy[visible], ids[visible])
+            supervision_in, supervision_out = supervision_zone.trigger(
+                sv.Detections(xyxy=xyxy[visible], tracker_id=ids[visible])
+            )
+            np.testing.assert_array_equal(lean_in, supervision_in)
+            np.testing.assert_array_equal(lean_out, supervision_out)
+
+        assert lean_zone.in_count == supervision_zone.in_count
+        assert lean_zone.out_count == supervision_zone.out_count

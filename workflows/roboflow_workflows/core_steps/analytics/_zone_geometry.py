@@ -1,6 +1,6 @@
 from collections import Counter, defaultdict, deque
 from math import sqrt
-from typing import DefaultDict, Deque, Optional, Sequence, Tuple, Union
+from typing import DefaultDict, Deque, Dict, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import supervision as sv
@@ -109,9 +109,14 @@ class LeanLineZone:
 
         minimum_crossing_threshold = 1
         self.crossing_history_length = max(2, minimum_crossing_threshold + 1)
-        self.crossing_state_history: DefaultDict[
-            Tuple[int, Optional[int]], Deque[bool]
-        ] = defaultdict(lambda: deque(maxlen=self.crossing_history_length))
+        self.crossing_state_history: DefaultDict[int, Deque[bool]] = defaultdict(
+            lambda: deque(maxlen=self.crossing_history_length)
+        )
+        # Mirrors supervision's LineZone: crossings are counted against the last
+        # confirmed side, and a track absent for `crossing_history_length`
+        # consecutive frames loses its state.
+        self._confirmed_crossing_side: Dict[int, bool] = {}
+        self._tracker_frames_absent: Dict[int, int] = {}
         self._in_count_per_class: Counter = Counter()
         self._out_count_per_class: Counter = Counter()
 
@@ -151,7 +156,15 @@ class LeanLineZone:
         crossed_in = np.full(len(xyxy), False)
         crossed_out = np.full(len(xyxy), False)
         if len(xyxy) == 0:
+            self._evict_stale_crossing_history(set())
             return crossed_in, crossed_out
+
+        # Trackers report a negative id for unconfirmed tracks, so distinct
+        # objects can share it: they get no crossing state at all.
+        unconfirmed = np.asarray(tracker_ids) < 0
+        self._evict_stale_crossing_history(
+            {int(tracker_id) for tracker_id in np.asarray(tracker_ids)[~unconfirmed]}
+        )
 
         all_anchors = _stack_anchor_coordinates(xyxy, self.triggering_anchors)
         limit_deltas = all_anchors[None, :, :, :] - self._limit_starts[:, None, None, :]
@@ -174,20 +187,28 @@ class LeanLineZone:
 
         class_id = None
         for index, tracker_id in enumerate(tracker_ids):
-            if not in_limits[index]:
+            if unconfirmed[index] or not in_limits[index]:
                 continue
             if has_any_left_trigger[index] and has_any_right_trigger[index]:
                 continue
 
-            tracker_state = has_any_left_trigger[index]
-            crossing_history = self.crossing_state_history[(tracker_id, class_id)]
+            tracker_state = bool(has_any_left_trigger[index])
+            key = int(tracker_id)
+            crossing_history = self.crossing_state_history[key]
             crossing_history.append(tracker_state)
+            confirmed_side = self._confirmed_crossing_side.setdefault(
+                key, tracker_state
+            )
             if len(crossing_history) < self.crossing_history_length:
                 continue
 
-            oldest_state = crossing_history[0]
-            if crossing_history.count(oldest_state) > 1:
+            if tracker_state == confirmed_side:
                 continue
+
+            if any(state != tracker_state for state in list(crossing_history)[1:]):
+                continue
+
+            self._confirmed_crossing_side[key] = tracker_state
 
             if tracker_state:
                 self._in_count_per_class[class_id] += 1
@@ -197,6 +218,19 @@ class LeanLineZone:
                 crossed_out[index] = True
 
         return crossed_in, crossed_out
+
+    def _evict_stale_crossing_history(self, current_keys: Set[int]) -> None:
+        for key in list(self.crossing_state_history):
+            if key in current_keys:
+                self._tracker_frames_absent.pop(key, None)
+                continue
+            absent = self._tracker_frames_absent.get(key, 0) + 1
+            if absent >= self.crossing_history_length:
+                del self.crossing_state_history[key]
+                self._confirmed_crossing_side.pop(key, None)
+                self._tracker_frames_absent.pop(key, None)
+            else:
+                self._tracker_frames_absent[key] = absent
 
 
 class LeanPolygonZone:

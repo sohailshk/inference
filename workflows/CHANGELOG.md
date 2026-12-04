@@ -133,6 +133,7 @@ because the Video Clip Recorder declares it as its minimum engine version.
 - A video clip whose uploader worker thread cannot start completes at once as
   `upload_failed`. Its admission ticket and capture are released, and the next
   clip still uploads.
+- The tensor-native Line Counter blocks (v1 and v2) match the standard ones on tracker lifecycles. A track that is absent from two consecutive frames starts over when it reappears, so it is no longer counted as crossing the line while it was out of view, and detections with negative (unconfirmed) tracker ids are ignored.
 - Compact segmentation masks stay compact when converting crop predictions to root coordinates. Resizing compact predictions uses the existing nearest-neighbour sampling one instance at a time, preserving mask pixels and serialized outputs without allocating a full dense mask stack. Dense and tensor-native paths are unchanged.
 
 ## `0.5.0`
